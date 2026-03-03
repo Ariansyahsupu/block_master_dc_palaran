@@ -62,6 +62,8 @@
         const TrendingUp = (props) => <IconBase {...props}><polyline points="23 6 13.5 15.5 8.5 10.5 1 18"/><polyline points="17 6 23 6 23 12"/></IconBase>;
         const ChevronLeft = (props) => <IconBase {...props}><polyline points="15 18 9 12 15 6"/></IconBase>;
         const Target = (props) => <IconBase {...props}><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/></IconBase>;
+        const Layers = (props) => <IconBase {...props}><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></IconBase>;
+        const Activity = (props) => <IconBase {...props}><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></IconBase>;
 
         function CheckCircleIcon() {
             return (
@@ -76,15 +78,24 @@
             const [sohFile, setSohFile] = useState(null);
             const [blockFile, setBlockFile] = useState(null);
             const [mb51File, setMb51File] = useState(null);
+            const [zmmrFiles, setZmmrFiles] = useState([]); 
+            
             const [isProcessing, setIsProcessing] = useState(false);
             const [step, setStep] = useState(1);
             const [error, setError] = useState('');
             const [mergedData, setMergedData] = useState([]);
             const [summary, setSummary] = useState({
-                totalItems: 0, totalValue: 0, blockedItems: 0, blockedValue: 0, recommendationCount: 0, recommendationValue: 0 
+                totalItems: 0, totalValue: 0, blockedItems: 0, blockedValue: 0, recommendationCount: 0, recommendationValue: 0,
+                // New Summary Fields
+                fastMovingVal: 0, fastMovingCount: 0,
+                medMovingVal: 0, medMovingCount: 0,
+                slowMovingVal: 0, slowMovingCount: 0
             });
             const [searchTerm, setSearchTerm] = useState('');
             const [filterStatus, setFilterStatus] = useState('ALL'); 
+
+            // Daftar PL untuk Remarks
+            const targetPLs = ['PL01', 'PL02', 'PL07', 'PL08', 'PL24', 'PL25', 'PL26'];
 
             // Logic Helpers
             const formatCurrency = (value) => new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', maximumFractionDigits: 0 }).format(value);
@@ -114,10 +125,19 @@
                 });
             };
 
+            const getZmmrValue = (zmmrData, plCode) => {
+                if (zmmrData[plCode]) return zmmrData[plCode];
+                const numericCode = plCode.replace("PL", "20"); 
+                if (zmmrData[numericCode]) return zmmrData[numericCode];
+                const shortCode = plCode.replace("PL", "");
+                if (zmmrData[shortCode]) return zmmrData[shortCode];
+                return "-";
+            };
+
             // Main Processor
             const handleProcess = async () => {
-                if (!sohFile || !blockFile || !mb51File) {
-                    setError("Harap unggah ketiga file: SOH, Block Master, dan MB51.");
+                if (!sohFile || !blockFile || !mb51File || zmmrFiles.length === 0) {
+                    setError("Harap unggah semua file: SOH, Block Master, MB51, dan minimal satu file ZMMR 002.");
                     return;
                 }
                 setIsProcessing(true);
@@ -127,8 +147,26 @@
                     const rawSoh = await readExcel(sohFile);
                     const rawBlock = await readExcel(blockFile);
                     const rawMb51 = await readExcel(mb51File);
+                    
+                    // 3. Map ZMMR 002
+                    const zmmrMap = new Map();
+                    for (const file of zmmrFiles) {
+                        const rawZmmr = await readExcel(file);
+                        rawZmmr.forEach(row => {
+                            const nRow = normalizeKeys(row);
+                            const matNum = nRow['material'] || nRow['materialnumber'];
+                            const plant = String(nRow['plant'] || nRow['plnt'] || "").trim();
+                            const category = nRow['abcindicator'] || nRow['abc'] || nRow['consumptionval'] || nRow['moving'] || nRow['category'] || "";
+                            if (matNum && plant) {
+                                const key = String(matNum).trim();
+                                if (!zmmrMap.has(key)) zmmrMap.set(key, {});
+                                const plantObj = zmmrMap.get(key);
+                                plantObj[plant] = category; 
+                            }
+                        });
+                    }
 
-                    // Map Block Master
+                    // 1. Map Block Master
                     const blockMap = new Map();
                     rawBlock.forEach(row => {
                         const nRow = normalizeKeys(row);
@@ -137,7 +175,7 @@
                         if (matNum) blockMap.set(String(matNum).trim(), { status: String(rawStatus).trim(), exists: true });
                     });
 
-                    // Map MB51
+                    // 2. Map MB51
                     const mb51Map = new Map();
                     rawMb51.forEach(row => {
                         const nRow = normalizeKeys(row);
@@ -150,12 +188,21 @@
                         }
                     });
 
-                    // Aggregate SOH
+                    // 4. Aggregate SOH
                     const aggregatedSoh = new Map();
                     rawSoh.forEach(row => {
                         const nRow = normalizeKeys(row);
+                        
+                        // --- UPDATED: FILTER BIN BLANK & PREFIX X/Z ---
+                        // Ambil storage bin, jika kosong maka skip
+                        const bin = String(nRow['storagebin'] || nRow['bin'] || "").trim().toUpperCase();
+                        
+                        // Skip if blank, or starts with X, or starts with Z
+                        if (!bin || bin.startsWith('X') || bin.startsWith('Z')) return; 
+
                         const material = String(nRow['material'] || nRow['materialnumber'] || "").trim();
                         if (!material) return; 
+                        
                         const qty = parseFloat(nRow['unrestricted']) || 0;
                         const value = parseFloat(nRow['valueunrestricted']) || 0;
                         const matDesc = nRow['materialdescription'] || nRow['description'] || nRow['materialdesc'];
@@ -174,8 +221,14 @@
                         }
                     });
 
-                    // Combine
+                    // 5. Combine All Data & Calculate Summary
                     let tempTotalVal = 0, tempBlockedVal = 0, tempBlockedCount = 0, tempRecCount = 0, tempRecValue = 0; 
+                    
+                    // Moving Summaries (Unblocked Only)
+                    let fastVal = 0, fastCount = 0;
+                    let medVal = 0, medCount = 0;
+                    let slowVal = 0, slowCount = 0;
+
                     const processed = [];
                     let index = 0;
 
@@ -183,6 +236,8 @@
                         const matKey = item.material;
                         const blockInfo = blockMap.get(matKey);
                         const mb51Data = mb51Map.get(matKey) || { count: 0, qty: 0 };
+                        const zmmrData = zmmrMap.get(matKey) || {};
+
                         let finalStatus = "Active", recommendation = "-", isBlocked = false, isRecommendation = false;
 
                         if (blockInfo) {
@@ -206,11 +261,35 @@
                         if (isBlocked) { tempBlockedVal += item.value; tempBlockedCount++; }
                         if (isRecommendation) { tempRecCount++; tempRecValue += item.value; }
 
+                        // --- NEW LOGIC: Resume Moving Categories for UNBLOCKED Items ---
+                        if (recommendation !== "Sudah terblock") {
+                            let isFast = false;
+                            let isMed = false;
+                            
+                            targetPLs.forEach(pl => {
+                                const val = getZmmrValue(zmmrData, pl);
+                                if (val.startsWith('A') || val.startsWith('B') || val.startsWith('C')) isFast = true;
+                                if (val.startsWith('D')) isMed = true;
+                            });
+
+                            if (isFast) {
+                                fastVal += item.value;
+                                fastCount++;
+                            } else if (isMed) {
+                                medVal += item.value;
+                                medCount++;
+                            } else {
+                                slowVal += item.value;
+                                slowCount++;
+                            }
+                        }
+
                         processed.push({
                             id: index++,
                             ...item,
                             mb51Count: mb51Data.count,
-                            mb51Qty: mb51Data.qty, 
+                            mb51Qty: mb51Data.qty,
+                            zmmrData: zmmrData, 
                             blockStatus: finalStatus,
                             recommendation,
                             isBlocked,
@@ -219,7 +298,14 @@
                     });
 
                     setMergedData(processed);
-                    setSummary({ totalItems: processed.length, totalValue: tempTotalVal, blockedItems: tempBlockedCount, blockedValue: tempBlockedVal, recommendationCount: tempRecCount, recommendationValue: tempRecValue });
+                    setSummary({ 
+                        totalItems: processed.length, totalValue: tempTotalVal, 
+                        blockedItems: tempBlockedCount, blockedValue: tempBlockedVal, 
+                        recommendationCount: tempRecCount, recommendationValue: tempRecValue,
+                        fastMovingVal: fastVal, fastMovingCount: fastCount,
+                        medMovingVal: medVal, medMovingCount: medCount,
+                        slowMovingVal: slowVal, slowMovingCount: slowCount
+                    });
                     setStep(2);
                 } catch (err) {
                     console.error(err);
@@ -228,16 +314,24 @@
             };
 
             const handleDownload = () => {
-                const ws = window.XLSX.utils.json_to_sheet(mergedData.map(item => ({
-                    "Material": item.material, "Description": item.description, "MPN": item.mpn, "Plant": item.plant, "SLoc": item.sloc, "Total Qty (SOH)": item.qty, "Total Value (SOH)": item.value, "Freq MB51": item.mb51Count, "Total Qty MB51": item.mb51Qty, "Status Block": item.blockStatus, "Rekomendasi": item.recommendation, "Is Flagged?": item.isBlocked ? "YES" : "NO"
-                })));
+                const ws = window.XLSX.utils.json_to_sheet(mergedData.map(item => {
+                    const rowData = {
+                        "Material": item.material, "Description": item.description, "MPN": item.mpn, "Plant": item.plant, "SLoc": item.sloc, "Total Qty (SOH)": item.qty, "Total Value (SOH)": item.value, "Freq MB51": item.mb51Count, "Total Qty MB51": item.mb51Qty, "Status Block": item.blockStatus, "Rekomendasi": item.recommendation
+                    };
+                    targetPLs.forEach(pl => {
+                        let cat = getZmmrValue(item.zmmrData, pl); 
+                        rowData[`Remarks ${pl}`] = cat;
+                    });
+                    rowData["Is Flagged?"] = item.isBlocked ? "YES" : "NO";
+                    return rowData;
+                }));
                 const wb = window.XLSX.utils.book_new();
                 window.XLSX.utils.book_append_sheet(wb, ws, "Hasil Analisa Stok");
                 window.XLSX.writeFile(wb, "Analisa_SOH_Full_Complete.xlsx");
             };
 
             const reset = () => {
-                setSohFile(null); setBlockFile(null); setMb51File(null); setMergedData([]); setStep(1); setSearchTerm('');
+                setSohFile(null); setBlockFile(null); setMb51File(null); setZmmrFiles([]); setMergedData([]); setStep(1); setSearchTerm('');
             };
 
             const filteredData = useMemo(() => {
@@ -254,18 +348,34 @@
             return (
                 <div className="flex flex-col min-h-screen">
                     
-                    {/* Navigation Bar dihapus sesuai permintaan */}
+                    {/* Top Navigation */}
+                    <nav className="bg-white border-b border-gray-200 px-6 py-4 flex justify-between items-center sticky top-0 z-50 shadow-sm">
+                        <div className="flex items-center gap-2">
+                            <div className="text-orange-custom font-black text-xl tracking-wider uppercase">DC PALARAN</div>
+                            <span className="text-orange-custom/70 text-xs font-semibold uppercase mt-1">Mining Logistics Hub</span>
+                        </div>
+                        <div className="hidden md:flex gap-6 text-sm font-medium text-gray-400">
+                            <a href="#" className="hover:text-orange-custom transition-colors">HOME</a>
+                            <a href="#" className="text-orange-custom">ANALYSIS TOOLS</a>
+                            <a href="#" className="hover:text-orange-custom transition-colors">FUNCTIONS</a>
+                            <a href="#" className="hover:text-orange-custom transition-colors">PROCESS</a>
+                            <a href="#" className="hover:text-orange-custom transition-colors">TRACKING</a>
+                            <a href="#" className="hover:text-orange-custom transition-colors">CATALOG</a>
+                            <a href="#" className="hover:text-orange-custom transition-colors">DASHBOARD</a>
+                        </div>
+                        <button className="bg-orange-custom hover:bg-orange-600 text-white font-bold py-2 px-6 rounded text-sm transition-colors shadow-md">
+                            CHECK STOCK
+                        </button>
+                    </nav>
 
                     {/* Main Content Area */}
                     <main className="flex-grow p-6 md:p-12 bg-[#F8F9FA]">
-                        <div className="max-w-6xl mx-auto">
+                        <div className="max-w-[1600px] mx-auto"> 
                             
-                            {/* Breadcrumb dihapus sesuai permintaan */}
-
                             {/* Main Card */}
                             <div className="bg-white rounded-lg shadow-lg overflow-hidden border border-gray-100">
                                 
-                                {/* Card Header (Dark Navy) with New Content */}
+                                {/* Card Header */}
                                 <div className="bg-navy-custom p-8 text-white">
                                     <div className="flex items-start gap-4 mb-4">
                                         <div className="p-3 bg-orange-custom/20 rounded-lg mt-1">
@@ -290,58 +400,54 @@
                                 {/* Step 1: Upload Form */}
                                 {step === 1 && (
                                     <div className="p-8 animate-in fade-in slide-in-from-bottom-4 duration-500">
-                                        <div className="grid md:grid-cols-3 gap-6 mb-8">
+                                        <div className="grid md:grid-cols-4 gap-6 mb-8">
                                             
-                                            {/* File 1 */}
+                                            {/* File 1: SOH */}
                                             <div className="group">
                                                 <label className="block text-slate-700 font-bold mb-2 text-sm">1. Data SOH (MB52)</label>
                                                 <div className={`relative border rounded-lg p-4 transition-all ${sohFile ? 'border-orange-custom bg-orange-50' : 'border-gray-300 hover:border-orange-300'}`}>
-                                                    <input 
-                                                        type="file" accept=".xlsx, .xls"
-                                                        onChange={(e) => setSohFile(e.target.files[0])}
-                                                        className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
-                                                    />
+                                                    <input type="file" accept=".xlsx, .xls" onChange={(e) => setSohFile(e.target.files[0])} className="absolute inset-0 w-full h-full opacity-0 cursor-pointer" />
                                                     <div className="flex items-center justify-between">
-                                                        <span className={`text-sm ${sohFile ? 'text-slate-800 font-medium' : 'text-slate-400'}`}>
-                                                            {sohFile ? sohFile.name : "Pilih File Excel..."}
-                                                        </span>
+                                                        <span className={`text-sm ${sohFile ? 'text-slate-800 font-medium' : 'text-slate-400'}`}>{sohFile ? sohFile.name : "Pilih File..."}</span>
                                                         {sohFile ? <CheckCircle className="w-5 h-5 text-orange-custom" /> : <Upload className="w-5 h-5 text-slate-300" />}
                                                     </div>
                                                 </div>
                                             </div>
 
-                                            {/* File 2 */}
+                                            {/* File 2: Block Master */}
                                             <div className="group">
                                                 <label className="block text-slate-700 font-bold mb-2 text-sm">2. Block Master</label>
                                                 <div className={`relative border rounded-lg p-4 transition-all ${blockFile ? 'border-orange-custom bg-orange-50' : 'border-gray-300 hover:border-orange-300'}`}>
-                                                    <input 
-                                                        type="file" accept=".xlsx, .xls"
-                                                        onChange={(e) => setBlockFile(e.target.files[0])}
-                                                        className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
-                                                    />
+                                                    <input type="file" accept=".xlsx, .xls" onChange={(e) => setBlockFile(e.target.files[0])} className="absolute inset-0 w-full h-full opacity-0 cursor-pointer" />
                                                     <div className="flex items-center justify-between">
-                                                        <span className={`text-sm ${blockFile ? 'text-slate-800 font-medium' : 'text-slate-400'}`}>
-                                                            {blockFile ? blockFile.name : "Pilih File Excel..."}
-                                                        </span>
+                                                        <span className={`text-sm ${blockFile ? 'text-slate-800 font-medium' : 'text-slate-400'}`}>{blockFile ? blockFile.name : "Pilih File..."}</span>
                                                         {blockFile ? <CheckCircle className="w-5 h-5 text-orange-custom" /> : <Upload className="w-5 h-5 text-slate-300" />}
                                                     </div>
                                                 </div>
                                             </div>
 
-                                            {/* File 3 */}
+                                            {/* File 3: MB51 */}
                                             <div className="group">
-                                                <label className="block text-slate-700 font-bold mb-2 text-sm">3. MB51 Cluster Kaltim</label>
+                                                <label className="block text-slate-700 font-bold mb-2 text-sm">3. MB51 Kaltim</label>
                                                 <div className={`relative border rounded-lg p-4 transition-all ${mb51File ? 'border-orange-custom bg-orange-50' : 'border-gray-300 hover:border-orange-300'}`}>
-                                                    <input 
-                                                        type="file" accept=".xlsx, .xls"
-                                                        onChange={(e) => setMb51File(e.target.files[0])}
-                                                        className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
-                                                    />
+                                                    <input type="file" accept=".xlsx, .xls" onChange={(e) => setMb51File(e.target.files[0])} className="absolute inset-0 w-full h-full opacity-0 cursor-pointer" />
                                                     <div className="flex items-center justify-between">
-                                                        <span className={`text-sm ${mb51File ? 'text-slate-800 font-medium' : 'text-slate-400'}`}>
-                                                            {mb51File ? mb51File.name : "Pilih File Excel..."}
-                                                        </span>
+                                                        <span className={`text-sm ${mb51File ? 'text-slate-800 font-medium' : 'text-slate-400'}`}>{mb51File ? mb51File.name : "Pilih File..."}</span>
                                                         {mb51File ? <CheckCircle className="w-5 h-5 text-orange-custom" /> : <Upload className="w-5 h-5 text-slate-300" />}
+                                                    </div>
+                                                </div>
+                                            </div>
+
+                                            {/* File 4: ZMMR 002 */}
+                                            <div className="group">
+                                                <label className="block text-slate-700 font-bold mb-2 text-sm">4. ZMMR 002 (ABC)</label>
+                                                <div className={`relative border rounded-lg p-4 transition-all ${zmmrFiles.length > 0 ? 'border-orange-custom bg-orange-50' : 'border-gray-300 hover:border-orange-300'}`}>
+                                                    <input type="file" accept=".xlsx, .xls" multiple onChange={(e) => setZmmrFiles(Array.from(e.target.files))} className="absolute inset-0 w-full h-full opacity-0 cursor-pointer" />
+                                                    <div className="flex flex-col justify-center h-full">
+                                                        <div className="flex items-center justify-between">
+                                                            <span className={`text-sm ${zmmrFiles.length > 0 ? 'text-slate-800 font-medium' : 'text-slate-400'}`}>{zmmrFiles.length > 0 ? `${zmmrFiles.length} File` : "Pilih Banyak File..."}</span>
+                                                            {zmmrFiles.length > 0 ? <CheckCircle className="w-5 h-5 text-orange-custom" /> : <Layers className="w-5 h-5 text-slate-300" />}
+                                                        </div>
                                                     </div>
                                                 </div>
                                             </div>
@@ -354,14 +460,7 @@
                                             </div>
                                         )}
 
-                                        <button
-                                            onClick={handleProcess}
-                                            disabled={isProcessing || !sohFile || !blockFile || !mb51File}
-                                            className={`w-full py-3 rounded-lg font-bold text-white shadow-md transition-all
-                                                ${isProcessing || !sohFile || !blockFile || !mb51File
-                                                    ? 'bg-slate-300 cursor-not-allowed' 
-                                                    : 'bg-orange-custom hover:bg-orange-600'}`}
-                                        >
+                                        <button onClick={handleProcess} disabled={isProcessing || !sohFile || !blockFile || !mb51File || zmmrFiles.length === 0} className={`w-full py-3 rounded-lg font-bold text-white shadow-md transition-all ${isProcessing || !sohFile || !blockFile || !mb51File || zmmrFiles.length === 0 ? 'bg-slate-300 cursor-not-allowed' : 'bg-orange-custom hover:bg-orange-600'}`}>
                                             {isProcessing ? "Memproses Data..." : "Submit Analisa"}
                                         </button>
                                     </div>
@@ -371,7 +470,7 @@
                                 {step === 2 && (
                                     <div className="bg-white animate-in fade-in slide-in-from-bottom-4 duration-500">
                                         
-                                        {/* Summary Strip */}
+                                        {/* Main Summary */}
                                         <div className="grid grid-cols-2 md:grid-cols-4 border-b border-gray-200">
                                             <div className="p-6 border-r border-gray-100">
                                                 <div className="text-xs font-bold text-slate-400 uppercase tracking-widest mb-1">Total Value SOH</div>
@@ -388,12 +487,47 @@
                                                 <div className="text-xs text-orange-700 font-bold mt-1">{summary.recommendationCount} Item "Ready in DC"</div>
                                             </div>
                                             <div className="p-6 flex items-center justify-center gap-2">
-                                                <button onClick={reset} className="p-2 text-slate-400 hover:text-navy-custom border border-gray-200 rounded hover:bg-gray-50">
-                                                    <RefreshCw className="w-5 h-5" />
-                                                </button>
-                                                <button onClick={handleDownload} className="flex-1 bg-green-600 hover:bg-green-700 text-white font-bold py-2 px-4 rounded text-sm flex items-center justify-center gap-2 shadow-sm transition-colors">
-                                                    <Download className="w-4 h-4" /> Download Excel
-                                                </button>
+                                                <button onClick={reset} className="p-2 text-slate-400 hover:text-navy-custom border border-gray-200 rounded hover:bg-gray-50"><RefreshCw className="w-5 h-5" /></button>
+                                                <button onClick={handleDownload} className="flex-1 bg-green-600 hover:bg-green-700 text-white font-bold py-2 px-4 rounded text-sm flex items-center justify-center gap-2 shadow-sm transition-colors"><Download className="w-4 h-4" /> Download Excel</button>
+                                            </div>
+                                        </div>
+
+                                        {/* Resume Kategori Moving (NEW SECTION) */}
+                                        <div className="p-6 bg-slate-50 border-b border-gray-200">
+                                            <h3 className="text-sm font-bold text-slate-600 uppercase mb-3 flex items-center gap-2">
+                                                <Activity className="w-4 h-4" /> Resume Kategori Moving (Belum Terblock)
+                                            </h3>
+                                            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                                                {/* Fast Moving Card */}
+                                                <div className="bg-white p-4 rounded-lg shadow-sm border-l-4 border-green-500">
+                                                    <div className="flex justify-between items-start">
+                                                        <div>
+                                                            <span className="text-xs font-bold text-green-700 uppercase">Fast Moving (A, B, C)</span>
+                                                            <div className="text-lg font-bold text-slate-800 mt-1">{formatCurrency(summary.fastMovingVal)}</div>
+                                                        </div>
+                                                        <span className="bg-green-100 text-green-800 text-xs font-bold px-2 py-1 rounded">{summary.fastMovingCount} Item</span>
+                                                    </div>
+                                                </div>
+                                                {/* Medium Moving Card */}
+                                                <div className="bg-white p-4 rounded-lg shadow-sm border-l-4 border-yellow-500">
+                                                    <div className="flex justify-between items-start">
+                                                        <div>
+                                                            <span className="text-xs font-bold text-yellow-700 uppercase">Medium Moving (D)</span>
+                                                            <div className="text-lg font-bold text-slate-800 mt-1">{formatCurrency(summary.medMovingVal)}</div>
+                                                        </div>
+                                                        <span className="bg-yellow-100 text-yellow-800 text-xs font-bold px-2 py-1 rounded">{summary.medMovingCount} Item</span>
+                                                    </div>
+                                                </div>
+                                                {/* Slow Moving Card */}
+                                                <div className="bg-white p-4 rounded-lg shadow-sm border-l-4 border-red-400">
+                                                    <div className="flex justify-between items-start">
+                                                        <div>
+                                                            <span className="text-xs font-bold text-red-700 uppercase">Slow / Non Moving</span>
+                                                            <div className="text-lg font-bold text-slate-800 mt-1">{formatCurrency(summary.slowMovingVal)}</div>
+                                                        </div>
+                                                        <span className="bg-red-100 text-red-800 text-xs font-bold px-2 py-1 rounded">{summary.slowMovingCount} Item</span>
+                                                    </div>
+                                                </div>
                                             </div>
                                         </div>
 
@@ -401,41 +535,29 @@
                                         <div className="p-4 bg-gray-50 border-b border-gray-200 flex flex-col md:flex-row justify-between items-center gap-4">
                                             <div className="relative w-full md:w-1/3">
                                                 <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
-                                                <input 
-                                                    type="text" 
-                                                    placeholder="Search Part Number..." 
-                                                    value={searchTerm}
-                                                    onChange={(e) => setSearchTerm(e.target.value)}
-                                                    className="w-full pl-9 pr-4 py-2 border border-gray-300 rounded focus:outline-none focus:border-orange-custom focus:ring-1 focus:ring-orange-custom text-sm bg-white"
-                                                />
+                                                <input type="text" placeholder="Search Part Number..." value={searchTerm} onChange={(e) => setSearchTerm(e.target.value)} className="w-full pl-9 pr-4 py-2 border border-gray-300 rounded focus:outline-none focus:border-orange-custom focus:ring-1 focus:ring-orange-custom text-sm bg-white" />
                                             </div>
                                             <div className="flex gap-2">
                                                 {['ALL', 'BLOCKED', 'RECOM'].map(status => (
-                                                    <button 
-                                                        key={status}
-                                                        onClick={() => setFilterStatus(status)}
-                                                        className={`px-4 py-1.5 rounded text-xs font-bold uppercase transition-colors ${filterStatus === status ? 'bg-navy-custom text-white' : 'bg-white border border-gray-300 text-slate-600 hover:bg-gray-100'}`}
-                                                    >
-                                                        {status === 'RECOM' ? 'Rekomendasi' : status}
-                                                    </button>
+                                                    <button key={status} onClick={() => setFilterStatus(status)} className={`px-4 py-1.5 rounded text-xs font-bold uppercase transition-colors ${filterStatus === status ? 'bg-navy-custom text-white' : 'bg-white border border-gray-300 text-slate-600 hover:bg-gray-100'}`}>{status === 'RECOM' ? 'Rekomendasi' : status}</button>
                                                 ))}
                                             </div>
                                         </div>
 
                                         {/* Table */}
-                                        <div className="overflow-x-auto">
-                                            <table className="w-full text-left text-sm">
-                                                <thead className="bg-navy-custom text-white uppercase text-xs">
+                                        <div className="overflow-x-auto max-h-[600px]">
+                                            <table className="w-full text-left text-sm whitespace-nowrap">
+                                                <thead className="bg-navy-custom text-white uppercase text-xs sticky top-0 z-10">
                                                     <tr>
-                                                        <th className="p-4 w-12 text-center">Flag</th>
-                                                        <th className="p-4">Material</th>
-                                                        <th className="p-4">Description</th>
-                                                        <th className="p-4 text-center">Freq MB51</th>
-                                                        <th className="p-4 text-right">Qty MB51</th>
-                                                        <th className="p-4 text-right">SOH Qty</th>
-                                                        <th className="p-4 text-right">SOH Value</th>
-                                                        <th className="p-4">Status</th>
+                                                        <th className="p-4 w-12 text-center bg-navy-custom">Flag</th>
+                                                        <th className="p-4 bg-navy-custom">Material</th>
+                                                        <th className="p-4 bg-navy-custom">Description</th>
+                                                        <th className="p-4 text-center bg-navy-custom">Freq MB51</th>
+                                                        <th className="p-4 text-right bg-navy-custom">SOH Qty</th>
+                                                        <th className="p-4 text-right bg-navy-custom">SOH Value</th>
+                                                        <th className="p-4 bg-navy-custom">Status Block</th>
                                                         <th className="p-4 bg-orange-custom text-white">Rekomendasi</th>
+                                                        {targetPLs.map(pl => <th key={pl} className="p-4 bg-gray-800 text-gray-300 border-l border-gray-700 text-center w-24">{pl}</th>)}
                                                     </tr>
                                                 </thead>
                                                 <tbody className="divide-y divide-gray-100">
@@ -443,24 +565,15 @@
                                                         filteredData.map((row, idx) => (
                                                             <tr key={row.id} className={`hover:bg-blue-50/50 transition-colors ${idx % 2 === 0 ? 'bg-white' : 'bg-gray-50/50'}`}>
                                                                 <td className="p-4 text-center">
-                                                                    {row.isBlocked ? (
-                                                                        <Ban className={`w-4 h-4 mx-auto ${row.isRecommendation ? 'text-orange-500' : 'text-red-500'}`} />
-                                                                    ) : (
-                                                                        <CheckCircle className="w-4 h-4 mx-auto text-green-500" />
-                                                                    )}
+                                                                    {row.isBlocked ? (<Ban className={`w-4 h-4 mx-auto ${row.isRecommendation ? 'text-orange-500' : 'text-red-500'}`} />) : (<CheckCircle className="w-4 h-4 mx-auto text-green-500" />)}
                                                                 </td>
                                                                 <td className="p-4 font-mono font-medium text-slate-700">{row.material}</td>
                                                                 <td className="p-4 text-slate-600 text-xs max-w-xs truncate" title={row.description}>{row.description}</td>
-                                                                <td className="p-4 text-center">
-                                                                    <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${row.mb51Count > 0 ? 'bg-blue-100 text-blue-800' : 'bg-gray-100 text-gray-400'}`}>{row.mb51Count}</span>
-                                                                </td>
-                                                                <td className="p-4 text-right font-mono text-slate-500">{formatNumber(row.mb51Qty)}</td>
+                                                                <td className="p-4 text-center"><span className={`px-2 py-0.5 rounded text-[10px] font-bold ${row.mb51Count > 0 ? 'bg-blue-100 text-blue-800' : 'bg-gray-100 text-gray-400'}`}>{row.mb51Count}</span></td>
                                                                 <td className="p-4 text-right font-bold text-slate-700">{formatNumber(row.qty)} <span className="text-[10px] font-normal text-gray-400">{row.uom}</span></td>
                                                                 <td className="p-4 text-right font-mono">{formatNumber(row.value)}</td>
                                                                 <td className="p-4">
-                                                                    {row.blockStatus !== 'Active' && row.blockStatus !== 'Listed (Status Blank)' ? (
-                                                                        <span className="text-[10px] font-bold text-red-600 bg-red-50 px-2 py-1 rounded border border-red-100">{row.blockStatus}</span>
-                                                                    ) : <span className="text-xs text-gray-400 italic">{row.blockStatus}</span>}
+                                                                    {row.blockStatus !== 'Active' && row.blockStatus !== 'Listed (Status Blank)' ? (<span className="text-[10px] font-bold text-red-600 bg-red-50 px-2 py-1 rounded border border-red-100">{row.blockStatus}</span>) : <span className="text-xs text-gray-400 italic">{row.blockStatus}</span>}
                                                                 </td>
                                                                 <td className={`p-4 border-l ${row.recommendation === 'Sudah terblock' ? 'bg-green-50/50' : (row.recommendation !== '-' ? 'bg-orange-50' : '')}`}>
                                                                     {row.recommendation !== '-' && (
@@ -470,10 +583,19 @@
                                                                         </span>
                                                                     )}
                                                                 </td>
+                                                                {targetPLs.map(pl => {
+                                                                    const val = getZmmrValue(row.zmmrData, pl);
+                                                                    let colorClass = "text-gray-400";
+                                                                    if(val.startsWith('A')) colorClass = "text-green-600 font-bold";
+                                                                    if(val.startsWith('B')) colorClass = "text-blue-600 font-bold";
+                                                                    if(val.startsWith('C')) colorClass = "text-yellow-600 font-bold";
+                                                                    if(val.startsWith('Z')) colorClass = "text-red-400";
+                                                                    return (<td key={pl} className="p-4 border-l border-gray-100 text-center text-xs"><span className={colorClass}>{val}</span></td>);
+                                                                })}
                                                             </tr>
                                                         ))
                                                     ) : (
-                                                        <tr><td colSpan="9" className="p-12 text-center text-gray-400 italic">No Data Found</td></tr>
+                                                        <tr><td colSpan={9 + targetPLs.length} className="p-12 text-center text-gray-400 italic">No Data Found</td></tr>
                                                     )}
                                                 </tbody>
                                             </table>
